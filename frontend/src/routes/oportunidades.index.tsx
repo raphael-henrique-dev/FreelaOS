@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { api } from "@/core/api";
-import { Filter, Search, Sparkles, Loader2, Trash2, Link as LinkIcon } from "lucide-react";
+import { Filter, Search, Sparkles, Loader2, Trash2, Link as LinkIcon, RefreshCw } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -112,6 +112,7 @@ function OpList({ opportunities, isLoading }: { opportunities: any[], isLoading:
   
   const [isExtracting, setIsExtracting] = useState(false);
   const [isExtractingUrl, setIsExtractingUrl] = useState(false);
+  const [reprocessingDate, setReprocessingDate] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const { mutateAsync: updateOportunidade } = useUpdateOportunidade();
 
@@ -208,6 +209,53 @@ function OpList({ opportunities, isLoading }: { opportunities: any[], isLoading:
     }
   }
 
+  useEffect(() => {
+    const handleRefresh = () => {
+      queryClient.invalidateQueries({ queryKey: ["opportunities"] });
+    };
+    window.addEventListener('opportunities-refresh', handleRefresh);
+    return () => {
+      window.removeEventListener('opportunities-refresh', handleRefresh);
+    };
+  }, [queryClient]);
+
+  async function handleReprocessarDia(date: string, items: any[]) {
+    if (!confirm(`Deseja reprocessar todas as ${items.length} oportunidades deste dia com a pipeline de IA?`)) return;
+    try {
+      setReprocessingDate(date);
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user?.id) {
+        toast.warning("Você precisa estar logado!");
+        return;
+      }
+
+      // Feedback instantâneo na Dynamic Island
+      window.dispatchEvent(new CustomEvent('agent-activity-trigger', {
+        detail: {
+          agente: 'Motor',
+          acao: `Iniciando reprocessamento em lote (${items.length} vagas)...`,
+          status: 'processando',
+          etapa: 1,
+          detalhes: { total_vagas: items.length }
+        }
+      }));
+
+      const vaga_ids = items.map(op => op.id);
+      const res = await api.post("/api/opportunities/reprocess-batch", {
+        user_id: session.user.id,
+        vaga_ids,
+      });
+
+      toast.success(res.data?.message || "Reprocessamento em lote iniciado! Acompanhe as etapas na Dynamic Island.");
+      queryClient.invalidateQueries({ queryKey: ["opportunities"] });
+    } catch (e: any) {
+      const msg = e.response?.data?.detail || e.message || "Erro ao reprocessar oportunidades.";
+      toast.error(msg);
+    } finally {
+      setReprocessingDate(null);
+    }
+  }
+
   return (
     <PageContainer>
       <PageHeader
@@ -273,14 +321,28 @@ function OpList({ opportunities, isLoading }: { opportunities: any[], isLoading:
                   {group.items.length} {group.items.length === 1 ? 'vaga' : 'vagas'}
                 </Badge>
               </h3>
-              <Button 
-                variant="outline" 
-                size="sm" 
-                className="border-red-500 text-red-500 hover:bg-red-500 hover:text-white h-8 text-xs px-2 sm:h-7"
-                onClick={() => handleIgnorarDia(group.items)}
-              >
-                <Trash2 className="mr-1.5 h-3 w-3" /> Ignorar todas deste dia
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button 
+                  variant="outline" 
+                  size="sm" 
+                  className="border-primary/40 text-primary hover:bg-primary hover:text-primary-foreground h-8 text-xs px-2 sm:h-7"
+                  onClick={() => handleReprocessarDia(group.date, group.items)}
+                  disabled={reprocessingDate === group.date}
+                  title="Executa novamente a pipeline completa (Analista e Redator IA) para todas as vagas deste dia"
+                >
+                  <RefreshCw className={`mr-1.5 h-3 w-3 ${reprocessingDate === group.date ? "animate-spin" : ""}`} />
+                  {reprocessingDate === group.date ? "Reprocessando..." : "Reprocessar todas deste dia"}
+                </Button>
+                <Button 
+                  variant="outline" 
+                  size="sm" 
+                  className="border-red-500 text-red-500 hover:bg-red-500 hover:text-white h-8 text-xs px-2 sm:h-7"
+                  onClick={() => handleIgnorarDia(group.items)}
+                  disabled={reprocessingDate === group.date}
+                >
+                  <Trash2 className="mr-1.5 h-3 w-3" /> Ignorar todas deste dia
+                </Button>
+              </div>
             </div>
             <OpTable groupItems={group.items} handleIgnore={(id) => { updateOportunidade({ id, data: { status: "Ignorada" } }).then(() => toast.success("Oportunidade ignorada")) }} />
           </div>

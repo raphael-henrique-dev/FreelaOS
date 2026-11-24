@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { createFileRoute, Link, notFound, useNavigate, useRouter } from "@tanstack/react-router";
-import { ArrowLeft, Sparkles, Trash2, ExternalLink, ChevronLeft, ChevronRight } from "lucide-react";
+import { ArrowLeft, Sparkles, Trash2, ExternalLink, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -102,6 +103,17 @@ function OpDetail() {
   const navigate = useNavigate();
   const router = useRouter();
   const [loadingParecer, setLoadingParecer] = useState(false);
+  const [loadingReprocessar, setLoadingReprocessar] = useState(false);
+
+  useEffect(() => {
+    const handleRefresh = () => {
+      router.invalidate();
+    };
+    window.addEventListener('opportunities-refresh', handleRefresh);
+    return () => {
+      window.removeEventListener('opportunities-refresh', handleRefresh);
+    };
+  }, [router]);
 
   async function handleGerarParecer() {
     setLoadingParecer(true);
@@ -110,13 +122,42 @@ function OpDetail() {
       if (!session?.user?.id) throw new Error("Usuário não logado");
       
       const res = await api.post("/api/analista/evaluate", { vaga_id: op.id, user_id: session.user.id });
-      
-      // Recarrega para buscar os dados frescos (score, status, parecer)
-      window.location.reload();
+      toast.success(res.data?.mensagem || "Parecer do Analista IA gerado com sucesso!");
+      await router.invalidate();
     } catch (e: any) {
-      alert("Erro ao acionar Analista IA: " + e.message);
+      const msg = e.response?.data?.detail || e.message || "Erro ao acionar Analista IA";
+      toast.error(msg);
     } finally {
       setLoadingParecer(false);
+    }
+  }
+
+  async function handleReprocessar() {
+    setLoadingReprocessar(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user?.id) throw new Error("Usuário não logado");
+      
+      // Feedback instantâneo na Dynamic Island
+      window.dispatchEvent(new CustomEvent('agent-activity-trigger', {
+        detail: {
+          agente: 'Motor',
+          acao: `Reprocessando oportunidade: [${op.titulo || 'Vaga'}]...`,
+          status: 'processando',
+          etapa: 1,
+          detalhes: { vaga_id: op.id, titulo: op.titulo, plataforma: op.plataforma }
+        }
+      }));
+
+      const res = await api.post("/api/opportunities/reprocess", { vaga_id: op.id, user_id: session.user.id });
+      
+      toast.success(res.data?.message || "Oportunidade reprocessada com sucesso!");
+      await router.invalidate();
+    } catch (e: any) {
+      const msg = e.response?.data?.detail || e.message || "Erro ao reprocessar oportunidade";
+      toast.error(msg);
+    } finally {
+      setLoadingReprocessar(false);
     }
   }
 
@@ -221,6 +262,18 @@ function OpDetail() {
                 </Button>
               )}
               
+              <Button
+                size="lg"
+                variant="outline"
+                className="w-full sm:w-auto hover:bg-primary/10 hover:text-primary hover:border-primary/40"
+                onClick={handleReprocessar}
+                disabled={loadingReprocessar || loadingParecer}
+                title="Executa novamente a pipeline completa (Analista e Redator IA)"
+              >
+                <RefreshCw className={`mr-2 h-4 w-4 ${loadingReprocessar ? "animate-spin" : ""}`} />
+                {loadingReprocessar ? "Reprocessando..." : "Reprocessar vaga"}
+              </Button>
+
               <div className="flex gap-3">
                 {op.url && (
                   <Button size="lg" variant="outline" asChild className="flex-1 sm:flex-none">

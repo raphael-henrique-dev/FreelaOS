@@ -9,6 +9,14 @@ class RedatorRequest(BaseModel):
     vaga_id: str
     user_id: str
 
+class ReprocessarRequest(BaseModel):
+    vaga_id: str
+    user_id: str
+
+class ReprocessarLoteRequest(BaseModel):
+    vaga_ids: list[str]
+    user_id: str
+
 class VagaBruta(BaseModel):
     texto: str
     plataforma: str = "99Freelas"

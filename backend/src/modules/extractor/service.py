@@ -339,3 +339,381 @@ def executar_extracao_url(user_id: str, url: str):
     urls_existentes = {op.get("url") for op in res_ops if op.get("url")}
     
     processar_vagas_pipeline(user_id, [vaga], urls_existentes, valor_minimo, automacao_ativada, limite_automacao, revisao_humana, limite_descarte, manual=True)
+
+def reprocessar_vaga(user_id: str, vaga_id: str, em_lote: bool = False, prefixo_lote: str = "") -> dict:
+    """
+    Reprocessa uma oportunidade que já existe no banco de dados através da pipeline de IA:
+    1. Reavalia a vaga com o Analista IA (novo score e parecer com base no perfil atual).
+    2. Se score < limite_descarte: marca como 'Ignorada'.
+    3. Se score >= limite_automacao:
+       - Gera nova proposta com o Redator IA.
+       - Se revisão humana estiver ligada: marca como 'Rascunho'.
+       - Se revisão humana estiver desligada: dispara o SenderService em background (caso ainda não enviada).
+    4. Se score intermediário: atualiza status para 'Analisada'.
+    """
+    logger.info(f"Reprocessando vaga {vaga_id} para o usuário {user_id}...")
+    
+    vaga = repo_op.get_opportunity(vaga_id)
+    if not vaga:
+        logger.error(f"Vaga {vaga_id} não encontrada para reprocessamento.")
+        raise ValueError("Oportunidade não encontrada no banco de dados.")
+
+    if vaga.get("perfil_id") and vaga.get("perfil_id") != user_id:
+        logger.warning(f"Tentativa de reprocessamento não autorizado para vaga {vaga_id} por {user_id}.")
+        raise ValueError("Acesso negado a esta oportunidade.")
+
+    from backend.src.core.llm_client import _get_active_llm, get_user_key, PROVIDER_NAMES
+    from backend.src.core.activity_logger import AgentActivityLogger
+
+    # Validação de credencial de IA do Analista
+    analista_llm = _get_active_llm(user_id, "analista")
+    if not get_user_key(user_id, analista_llm):
+        prov_label = PROVIDER_NAMES.get(analista_llm, analista_llm.upper())
+        msg = f"Reprocessamento pausado: configure sua API Key ({prov_label}) em Configurações."
+        logger.warning(f"[Extractor] {msg} (user_id={user_id})")
+        AgentActivityLogger.log(user_id, "Analista", msg, "alerta", 2, {"vaga_id": vaga_id})
+        raise ValueError(msg)
+
+    titulo = vaga.get("titulo", "Oportunidade")
+    plataforma = vaga.get("plataforma", "Desconhecida")
+    status_anterior = vaga.get("status")
+    prefixo = f"[{prefixo_lote}] " if prefixo_lote else ""
+
+    perfil = repo_profile.get_profile(user_id)
+    valor_minimo = perfil.get("valor_projeto_minimo", 0) if perfil else 0
+    config_res = repo_profile.get_user_settings(user_id)
+
+    limite_automacao = 70
+    limite_descarte = 30
+    automacao_ativada = True
+    revisao_humana = True
+
+    if config_res:
+        modelos_proposta = config_res.get("modelos_proposta")
+        if isinstance(modelos_proposta, dict):
+            limite_automacao = modelos_proposta.get("limite_automacao", 70)
+            limite_descarte = modelos_proposta.get("limite_descarte", 30)
+            automacao_ativada = modelos_proposta.get("automacao_ativada", True)
+        if config_res.get("revisao_humana_obrigatoria") is not None:
+            revisao_humana = bool(config_res.get("revisao_humana_obrigatoria"))
+
+    # Etapa 1: Início do ciclo da oportunidade
+    AgentActivityLogger.log(
+        user_id,
+        "Motor",
+        f"{prefixo}Iniciando reprocessamento: [{titulo}]",
+        "processando",
+        1,
+        {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+    )
+
+    # Etapa 2: Analista IA
+    logger.info(f"Acionando Analista IA para reavaliar vaga {vaga_id}...")
+    AgentActivityLogger.log(
+        user_id,
+        "Analista",
+        f"{prefixo}Reavaliando compatibilidade: [{titulo}]",
+        "processando",
+        2,
+        {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+    )
+
+    analista_res = AnalistaService.avaliar_oportunidade(vaga_id, user_id)
+    score = analista_res.get("score", 0)
+
+    AgentActivityLogger.log(
+        user_id,
+        "Analista",
+        f"{prefixo}Score de {score}% recalculado para [{titulo}]",
+        "sucesso" if score >= limite_automacao else "alerta",
+        2,
+        {"vaga_id": vaga_id, "score": score, "titulo": titulo, "plataforma": plataforma},
+    )
+
+    # Verificação de descarte automático
+    if score < limite_descarte:
+        logger.info(
+            f"Vaga {vaga_id} ({titulo}) recebeu score {score} < corte ({limite_descarte}). Marcando como Ignorada."
+        )
+        repo_op.update_opportunity(vaga_id, {"status": "Ignorada"})
+        AgentActivityLogger.log(
+            user_id,
+            "Analista",
+            f"{prefixo}Vaga ignorada automaticamente (Score {score} < {limite_descarte})",
+            "sucesso",
+            2,
+            {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+        )
+        vaga_atualizada = repo_op.get_opportunity(vaga_id)
+        if not em_lote:
+            AgentActivityLogger.log(
+                user_id,
+                "Motor",
+                f"Reprocessamento de [{titulo}] concluído! (Score: {score}%, Status: Ignorada)",
+                "concluido",
+                4,
+                {"vaga_id": vaga_id, "score": score, "novo_status": "Ignorada"},
+            )
+        else:
+            AgentActivityLogger.log(
+                user_id,
+                "Motor",
+                f"{prefixo}Vaga processada (Score: {score}%, Status: Ignorada)",
+                "sucesso",
+                4,
+                {"vaga_id": vaga_id, "score": score, "novo_status": "Ignorada"},
+            )
+        return {
+            "status": "success",
+            "message": f"Oportunidade reprocessada: Score {score}% (abaixo do corte de {limite_descarte}%, marcada como Ignorada).",
+            "score": score,
+            "novo_status": "Ignorada",
+            "oportunidade": vaga_atualizada,
+        }
+
+    # Etapa 3: Redator IA & Sender
+    proposta_gerada = None
+    if automacao_ativada and score >= limite_automacao:
+        logger.info(f"Score {score} atingiu a meta (>={limite_automacao}). Acionando Redator IA...")
+        AgentActivityLogger.log(
+            user_id,
+            "Redator",
+            f"{prefixo}Gerando nova proposta sob medida para [{titulo}]...",
+            "processando",
+            3,
+            {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma, "score": score},
+        )
+
+        # Checa credencial de IA do Redator antes de invocar
+        redator_llm = _get_active_llm(user_id, "redator")
+        if not get_user_key(user_id, redator_llm):
+            prov_label = PROVIDER_NAMES.get(redator_llm, redator_llm.upper())
+            msg = f"Redator pausado: configure sua API Key ({prov_label}) em Configurações."
+            logger.warning(f"[Extractor] {msg} (user_id={user_id})")
+            AgentActivityLogger.log(user_id, "Redator", msg, "alerta", 3, {"vaga_id": vaga_id})
+            if vaga.get("status") in ("Ignorada", "Aguardando Análise"):
+                repo_op.update_opportunity(vaga_id, {"status": "Analisada"})
+            vaga_atualizada = repo_op.get_opportunity(vaga_id)
+            return {
+                "status": "partial_success",
+                "message": f"Análise concluída com Score {score}%, mas a geração de proposta requer a API Key de {prov_label}.",
+                "score": score,
+                "novo_status": vaga_atualizada.get("status", "Analisada") if vaga_atualizada else "Analisada",
+                "oportunidade": vaga_atualizada,
+            }
+
+        try:
+            result_redator = RedatorService.gerar_proposta(vaga_id, user_id)
+            proposta_gerada = result_redator
+            logger.info(f"Proposta regerada com sucesso para a vaga {vaga_id}!")
+            AgentActivityLogger.log(
+                user_id,
+                "Redator",
+                f"{prefixo}Proposta gerada com sucesso para [{titulo}]",
+                "sucesso",
+                3,
+                {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+            )
+
+            # Etapa 4: Sender
+            if revisao_humana:
+                logger.info("Revisão humana ativada. Vaga mantida em Rascunho.")
+                repo_op.update_opportunity(vaga_id, {"status": "Rascunho"})
+                AgentActivityLogger.log(
+                    user_id,
+                    "Sender",
+                    f"{prefixo}Salvo em Rascunho para sua revisão: [{titulo}]",
+                    "sucesso",
+                    4,
+                    {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+                )
+            elif status_anterior in ("Proposta enviada", "Aceito", "Em Andamento", "Concluído"):
+                logger.info(
+                    f"Vaga {vaga_id} já possuía status '{status_anterior}'. Envio automático não reenviado."
+                )
+                repo_op.update_opportunity(vaga_id, {"status": status_anterior})
+                AgentActivityLogger.log(
+                    user_id,
+                    "Sender",
+                    f"{prefixo}Proposta mantida como '{status_anterior}' (já enviada anteriormente)",
+                    "sucesso",
+                    4,
+                    {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+                )
+            else:
+                logger.info("Revisão humana desligada. Enviando proposta automaticamente!")
+                AgentActivityLogger.log(
+                    user_id,
+                    "Sender",
+                    f"{prefixo}Enviando proposta automaticamente para [{titulo}]...",
+                    "processando",
+                    4,
+                    {"vaga_id": vaga_id, "titulo": titulo, "plataforma": plataforma},
+                )
+                threading.Thread(
+                    target=SenderService.submit_proposta,
+                    args=(
+                        vaga_id,
+                        user_id,
+                        result_redator.get("proposta", ""),
+                        result_redator.get("valor") or valor_minimo,
+                        result_redator.get("prazo", "3 dias"),
+                    ),
+                ).start()
+        except Exception as redator_err:
+            logger.error(f"Erro ao regerar proposta para {vaga_id}: {redator_err}", exc_info=True)
+            AgentActivityLogger.log(
+                user_id,
+                "Redator",
+                f"{prefixo}Erro na geração de proposta: {str(redator_err)[:100]}",
+                "erro",
+                3,
+                {"vaga_id": vaga_id, "plataforma": plataforma},
+            )
+    else:
+        if not automacao_ativada:
+            logger.info("Automação do Redator IA está desligada nas configurações.")
+        else:
+            logger.info(f"Score {score} abaixo da meta ({limite_automacao}). Vaga mantida/marcada como Analisada.")
+        if vaga.get("status") in ("Ignorada", "Aguardando Análise"):
+            repo_op.update_opportunity(vaga_id, {"status": "Analisada"})
+        AgentActivityLogger.log(
+            user_id,
+            "Analista",
+            f"{prefixo}Vaga analisada com Score {score}% (mantida para revisão manual)",
+            "sucesso",
+            4,
+            {"vaga_id": vaga_id, "score": score},
+        )
+
+    vaga_atualizada = repo_op.get_opportunity(vaga_id)
+    novo_status = vaga_atualizada.get("status", "Analisada") if vaga_atualizada else "Analisada"
+    
+    if not em_lote:
+        AgentActivityLogger.log(
+            user_id,
+            "Motor",
+            f"Reprocessamento de [{titulo}] concluído! (Score: {score}%, Status: {novo_status})",
+            "concluido",
+            4,
+            {"vaga_id": vaga_id, "score": score, "novo_status": novo_status},
+        )
+    else:
+        AgentActivityLogger.log(
+            user_id,
+            "Motor",
+            f"{prefixo}Vaga processada com sucesso (Score: {score}%, Status: {novo_status})",
+            "sucesso",
+            4,
+            {"vaga_id": vaga_id, "score": score, "novo_status": novo_status},
+        )
+
+    return {
+        "status": "success",
+        "message": f"Oportunidade reprocessada com sucesso! Novo Score: {score}%.",
+        "score": score,
+        "novo_status": novo_status,
+        "proposta": proposta_gerada,
+        "oportunidade": vaga_atualizada,
+    }
+
+
+def reprocessar_vagas_lote(user_id: str, vaga_ids: list[str]) -> dict:
+    """
+    Reprocessa uma lista de oportunidades em lote para o usuário.
+    Executa a pipeline de IA para cada oportunidade sequencialmente com tratamento de erros isolado.
+    """
+    logger.info(f"Iniciando reprocessamento em lote de {len(vaga_ids)} vagas para usuário {user_id}...")
+    if not vaga_ids:
+        return {
+            "status": "success",
+            "message": "Nenhuma vaga informada para reprocessamento.",
+            "total": 0,
+            "sucessos": 0,
+            "falhas": 0,
+            "resultados": [],
+        }
+
+    from backend.src.core.activity_logger import AgentActivityLogger
+    from backend.src.core.browser_manager import BrowserManager
+    from backend.src.core.llm_client import _get_active_llm, get_user_key, PROVIDER_NAMES
+
+    # Validação prévia de credencial do Analista
+    analista_llm = _get_active_llm(user_id, "analista")
+    if not get_user_key(user_id, analista_llm):
+        prov_label = PROVIDER_NAMES.get(analista_llm, analista_llm.upper())
+        msg = f"Reprocessamento em lote pausado: configure sua API Key ({prov_label}) em Configurações."
+        logger.warning(f"[Extractor] {msg} (user_id={user_id})")
+        AgentActivityLogger.log(user_id, "Analista", msg, "alerta", 2)
+        raise ValueError(msg)
+
+    total = len(vaga_ids)
+    resultados = []
+    sucessos = 0
+    falhas = 0
+
+    AgentActivityLogger.log(
+        user_id,
+        "Motor",
+        f"Iniciando reprocessamento em lote de {total} vaga(s)...",
+        "processando",
+        1,
+        {"total": total, "total_vagas": total},
+    )
+
+    for idx, vid in enumerate(vaga_ids, start=1):
+        if BrowserManager.is_cancelled(user_id):
+            logger.info(f"Reprocessamento em lote cancelado devido a logout para {user_id}.")
+            AgentActivityLogger.log(user_id, "Motor", "Reprocessamento em lote interrompido.", "alerta", 4)
+            break
+
+        prefixo = f"{idx}/{total}"
+        try:
+            res = reprocessar_vaga(user_id, vid, em_lote=True, prefixo_lote=prefixo)
+            sucessos += 1
+            resultados.append({
+                "vaga_id": vid,
+                "status": "success",
+                "score": res.get("score"),
+                "novo_status": res.get("novo_status"),
+            })
+        except Exception as e:
+            falhas += 1
+            logger.error(f"Erro ao reprocessar vaga {vid} no lote: {e}")
+            AgentActivityLogger.log(
+                user_id,
+                "Motor",
+                f"[{prefixo}] Erro ao reprocessar vaga: {str(e)[:80]}",
+                "erro",
+                2,
+                {"vaga_id": vid},
+            )
+            resultados.append({
+                "vaga_id": vid,
+                "status": "error",
+                "error": str(e),
+            })
+
+    msg_fim = f"Reprocessamento em lote concluído! {sucessos} de {total} vaga(s) processada(s) com sucesso"
+    if falhas > 0:
+        msg_fim += f" e {falhas} falha(s)."
+    else:
+        msg_fim += "."
+
+    AgentActivityLogger.log(
+        user_id,
+        "Motor",
+        msg_fim,
+        "concluido" if falhas == 0 else "alerta",
+        4,
+        {"total": total, "sucessos": sucessos, "falhas": falhas},
+    )
+
+    return {
+        "status": "success",
+        "message": msg_fim,
+        "total": total,
+        "sucessos": sucessos,
+        "falhas": falhas,
+        "resultados": resultados,
+    }

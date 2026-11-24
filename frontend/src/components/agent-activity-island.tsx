@@ -146,6 +146,7 @@ export function AgentActivityIsland() {
             }
             // Tratamento de conclusão de ciclo: Espera 10 segundos antes de ocultar
             else if (newActivity.status === "concluido") {
+              window.dispatchEvent(new CustomEvent('opportunities-refresh'));
               dismissTimerRef.current = setTimeout(() => {
                 if (isMounted) {
                   setIsVisible(false);
@@ -183,10 +184,33 @@ export function AgentActivityIsland() {
       if (dismissTimerRef.current) {
         clearTimeout(dismissTimerRef.current);
       }
-      // Watchdog removido: a ilha fica visível até que o backend emita o sinal de 'concluido' ou 'erro'
+    };
+
+    const handleActivityTrigger = (event: Event) => {
+      const customEvent = event as CustomEvent<Partial<AgentActivity>>;
+      const detail = customEvent.detail;
+      if (!detail) return;
+
+      setCurrentActivity({
+        id: 'client-trigger-' + Date.now(),
+        perfil_id: '',
+        agente: detail.agente || 'Motor',
+        acao: detail.acao || 'Processando...',
+        status: detail.status || 'processando',
+        etapa: detail.etapa || 1,
+        detalhes: detail.detalhes || {},
+        criado_em: new Date().toISOString(),
+      });
+      setIsVisible(true);
+
+      if (dismissTimerRef.current) {
+        clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
     };
 
     window.addEventListener('motor-started', handleMotorStarted);
+    window.addEventListener('agent-activity-trigger', handleActivityTrigger);
     setupSubscription();
 
     return () => {
@@ -194,8 +218,39 @@ export function AgentActivityIsland() {
       if (channel) supabase.removeChannel(channel);
       if (dismissTimerRef.current) clearTimeout(dismissTimerRef.current);
       window.removeEventListener('motor-started', handleMotorStarted);
+      window.removeEventListener('agent-activity-trigger', handleActivityTrigger);
     };
   }, []);
+
+  // Polling de fallback a cada 3s durante status "processando" caso o WebSocket oscile
+  useEffect(() => {
+    if (!isVisible || currentActivity?.status !== "processando") return;
+
+    let isMounted = true;
+    const interval = setInterval(async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session?.user?.id || !isMounted) return;
+
+        const latest = await getLatestAgentActivity(session.user.id);
+        if (latest && isMounted) {
+          if (!currentActivity || latest.id !== currentActivity.id || latest.acao !== currentActivity.acao) {
+            setCurrentActivity(latest as AgentActivity);
+            if (latest.status === "concluido") {
+              window.dispatchEvent(new CustomEvent('opportunities-refresh'));
+            }
+          }
+        }
+      } catch (err) {
+        // silencioso
+      }
+    }, 3000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, [isVisible, currentActivity?.status, currentActivity?.id, currentActivity?.acao]);
 
   if (!isVisible || !currentActivity) return null;
 
