@@ -85,8 +85,8 @@ class PrivacyService:
 
         # 2. Remove de eventuais loops em background (Autopilot)
         try:
-            from backend.src.modules.extractor.router import active_autopilots
-            active_autopilots.discard(perfil_id)
+            from backend.src.modules.extractor.scheduler import autopilot_scheduler
+            autopilot_scheduler.stop_user(perfil_id, apply_cooldown=False, log_activity=False)
         except Exception:
             pass
 

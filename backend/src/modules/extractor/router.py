@@ -1,12 +1,11 @@
-from fastapi import Depends
+from fastapi import Depends, APIRouter, BackgroundTasks, HTTPException
 from backend.src.core.auth import get_current_user, verify_user_ownership
-from fastapi import APIRouter, BackgroundTasks
 from pydantic import BaseModel
-import asyncio
 import logging
 
 from backend.src.core.browser_manager import BrowserManager
 from backend.src.modules.extractor.service import executar_extracao, executar_extracao_url
+from backend.src.modules.extractor.scheduler import autopilot_scheduler
 from backend.src.modules.opportunities.repository import ProfileRepository
 
 repo_profile = ProfileRepository()
@@ -21,59 +20,11 @@ class UrlExtractorRequest(BaseModel):
     user_id: str
     url: str
 
-active_autopilots = set()
-
-async def autopilot_loop(user_id: str, interval_hours: int = 3):
-    interval_seconds = interval_hours * 3600
-    while user_id in active_autopilots and not BrowserManager.is_cancelled(user_id):
-        try:
-            conf_res = repo_profile.get_user_settings(user_id)
-            if conf_res and conf_res.get("piloto_automatico_ativado"):
-                logger.info(f"Iniciando ciclo programado (Autopilot) para {user_id}")
-                await asyncio.to_thread(executar_extracao, user_id)
-            else:
-                logger.info(f"Autopilot desativado no banco para {user_id}. Parando o loop.")
-                active_autopilots.discard(user_id)
-                break
-        except Exception as e:
-            if BrowserManager.is_cancelled(user_id):
-                break
-            logger.error(f"Erro no loop principal do Autopilot: {e}", exc_info=True)
-        
-        logger.debug(f"Autopilot aguardando {interval_hours} hora(s) para o próximo ciclo...")
-        await asyncio.sleep(interval_seconds)
-    
-    if user_id in active_autopilots:
-        active_autopilots.discard(user_id)
+# Mantido por compatibilidade com outros módulos (ex: auth/privacy)
+active_autopilots = autopilot_scheduler.active_autopilots
 
 def manage_autopilot(user_id: str):
-    conf = repo_profile.get_user_settings(user_id)
-    if conf and conf.get("piloto_automatico_ativado"):
-        BrowserManager.clear_cancelled(user_id)
-        if user_id not in active_autopilots:
-            active_autopilots.add(user_id)
-            interval = conf.get("interval_hours", 3)
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(autopilot_loop(user_id, interval_hours=interval))
-            except RuntimeError:
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        asyncio.run_coroutine_threadsafe(autopilot_loop(user_id, interval_hours=interval), loop)
-                    else:
-                        loop.create_task(autopilot_loop(user_id, interval_hours=interval))
-                except Exception as e:
-                    logger.error(f"Erro ao agendar autopilot_loop: {e}")
-            return {"status": "started", "message": "Autopilot ativado no backend."}
-    else:
-        if user_id in active_autopilots:
-            active_autopilots.discard(user_id)
-            BrowserManager.cancel_user(user_id)
-            from backend.src.core.activity_logger import AgentActivityLogger
-            AgentActivityLogger.log(user_id, "Motor", "Piloto automático desligado.", "concluido", 4)
-            return {"status": "stopped", "message": "Autopilot desativado."}
-    return {"status": "unchanged"}
+    return autopilot_scheduler.check_user(user_id)
 
 from backend.src.modules.extractor.repository import ActivityRepository
 
@@ -123,6 +74,15 @@ def trigger_url_extraction(req: UrlExtractorRequest, background_tasks: Backgroun
 
 @router.post("/api/autopilot/check")
 async def check_autopilot(req: ExtractorRequest, current_user: dict = Depends(get_current_user)):
-    from fastapi import HTTPException
-    if req.user_id != current_user['user_id']: raise HTTPException(status_code=403)
-    return manage_autopilot(req.user_id)
+    if req.user_id != current_user['user_id']:
+        raise HTTPException(status_code=403, detail="Acesso negado")
+    result = manage_autopilot(req.user_id)
+    if result.get("status") == "cooldown":
+        raise HTTPException(status_code=429, detail=result.get("message"))
+    return result
+
+@router.get("/api/autopilot/status")
+async def get_autopilot_status(user_id: str, current_user: dict = Depends(get_current_user)):
+    if user_id != current_user['user_id']:
+        raise HTTPException(status_code=403, detail="Acesso negado")
+    return autopilot_scheduler.get_status(user_id)

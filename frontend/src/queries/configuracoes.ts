@@ -127,11 +127,19 @@ export function useSaveConfiguracoes() {
 
       if (configError) throw configError;
 
+      // Sincroniza novo intervalo com o cron do backend caso o piloto automático esteja ligado
+      try {
+        await api.post("/api/autopilot/check", { user_id: payload.userId });
+      } catch {
+        // silencioso (ex: cooldown ou offline)
+      }
+
       return true;
     },
     onSuccess: () => {
       toast.success("Configurações salvas com sucesso!");
       queryClient.invalidateQueries({ queryKey: ["configuracoes"] });
+      queryClient.invalidateQueries({ queryKey: ["autopilot"] });
     },
     onError: (error: any) => {
       toast.error(error.message || "Erro ao salvar alterações");

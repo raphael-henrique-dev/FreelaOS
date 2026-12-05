@@ -1,12 +1,13 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useState, useEffect, useMemo, useRef } from "react";
-import { Activity, Power, Loader2, FileText, CheckCircle2 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Activity, Power, Loader2, FileText } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { PageContainer, PageHeader } from "@/components/page-header";
-import { useAutopilotStatus, useToggleAutopilot, useAgentActivities } from "@/queries/agentes";
+import { useAutopilotStatus, useToggleAutopilot, useAgentActivities, type AutopilotStatusData } from "@/queries/agentes";
 import { AgentLogsSheet } from "@/components/agent-logs-sheet";
 
 export const Route = createFileRoute("/agentes")({
@@ -42,45 +43,52 @@ function AgentesPageWrapper() {
     );
   }
 
-  return <AgentesPage userId={data.userId} initialAutopilot={data.autopilot} intervalHours={data.intervalHours} />;
+  return <AgentesPage statusData={data} />;
 }
 
-function useAutopilotCountdown(isActive: boolean, intervalHours: number) {
+/**
+ * Espelha estritamente o contador autoritativo do backend (`GET /api/autopilot/status`).
+ * Não mantém estado independente em localStorage.
+ */
+function useServerAutopilotCountdown(
+  isActive: boolean,
+  isRunning: boolean,
+  secondsRemaining: number | null,
+  syncedAt: number,
+  onZero?: () => void
+) {
   const [timeLeft, setTimeLeft] = useState<number | null>(null);
+  const zeroTriggeredRef = useRef(false);
 
   useEffect(() => {
-    if (!isActive) {
-      localStorage.removeItem("autopilot_next_run");
+    zeroTriggeredRef.current = false;
+
+    if (!isActive || isRunning || secondsRemaining === null) {
       setTimeLeft(null);
       return;
     }
 
-    const intervalMs = intervalHours * 3600 * 1000;
-    
-    let nextRunStr = localStorage.getItem("autopilot_next_run");
-    let nextRun = nextRunStr ? parseInt(nextRunStr, 10) : 0;
-    
-    const updateTimer = () => {
-      const now = Date.now();
-      if (!nextRunStr || nextRun <= now) {
-        nextRun = now + intervalMs;
-        localStorage.setItem("autopilot_next_run", nextRun.toString());
-        nextRunStr = nextRun.toString();
+    const computeRemaining = () => {
+      const elapsedSec = Math.floor((Date.now() - syncedAt) / 1000);
+      const rem = Math.max(0, secondsRemaining - elapsedSec);
+      setTimeLeft(rem);
+      if (rem === 0 && !zeroTriggeredRef.current) {
+        zeroTriggeredRef.current = true;
+        onZero?.();
       }
-      setTimeLeft(Math.max(0, Math.floor((nextRun - now) / 1000)));
     };
 
-    updateTimer();
-    const timerId = setInterval(updateTimer, 1000);
+    computeRemaining();
+    const timerId = setInterval(computeRemaining, 1000);
     return () => clearInterval(timerId);
-  }, [isActive, intervalHours]);
+  }, [isActive, isRunning, secondsRemaining, syncedAt, onZero]);
 
   if (timeLeft === null) return null;
 
   const h = Math.floor(timeLeft / 3600);
   const m = Math.floor((timeLeft % 3600) / 60);
   const s = timeLeft % 60;
-  
+
   return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
 
@@ -148,17 +156,69 @@ const AGENTS_LIST: FreelaAgent[] = [
   },
 ];
 
-function AgentesPage({ userId, initialAutopilot, intervalHours }: { userId: string, initialAutopilot: boolean, intervalHours: number }) {
+function AgentesPage({ statusData }: { statusData: AutopilotStatusData }) {
+  const { userId, autopilot: initialAutopilot, isRunning, intervalHours, secondsRemaining, cooldownRemainingSeconds, syncedAt } = statusData;
+  const queryClient = useQueryClient();
   const { mutateAsync: toggleAutopilot, isPending } = useToggleAutopilot();
-  const countdown = useAutopilotCountdown(initialAutopilot, intervalHours);
+
+  const [cooldownLeft, setCooldownLeft] = useState<number>(cooldownRemainingSeconds || 0);
+
+  // Sincroniza cooldown com o backend
+  useEffect(() => {
+    if (cooldownRemainingSeconds > 0) {
+      setCooldownLeft((prev) => Math.max(prev, cooldownRemainingSeconds));
+    }
+  }, [cooldownRemainingSeconds, syncedAt]);
+
+  // Decrementa o timer de segurança de 3s após desligar
+  useEffect(() => {
+    if (cooldownLeft <= 0) return;
+    const id = setInterval(() => {
+      setCooldownLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [cooldownLeft > 0]);
+
+  // Atualiza status do servidor assim que a Dynamic Island concluir um ciclo
+  useEffect(() => {
+    const handleRefresh = () => {
+      queryClient.invalidateQueries({ queryKey: ["autopilot"] });
+    };
+    window.addEventListener("opportunities-refresh", handleRefresh);
+    return () => window.removeEventListener("opportunities-refresh", handleRefresh);
+  }, [queryClient]);
+
+  const handleCountdownZero = useMemo(
+    () => () => {
+      queryClient.invalidateQueries({ queryKey: ["autopilot"] });
+    },
+    [queryClient]
+  );
+
+  const countdown = useServerAutopilotCountdown(
+    initialAutopilot,
+    isRunning,
+    secondsRemaining,
+    syncedAt,
+    handleCountdownZero
+  );
   
   const [logsOpen, setLogsOpen] = useState(false);
   const [selectedAgentForLogs, setSelectedAgentForLogs] = useState<string | null>(null);
 
   const { data: rawLogs } = useAgentActivities(userId, 100);
 
-  const handleToggle = () => {
-    toggleAutopilot({ userId, newState: !initialAutopilot });
+  const handleToggle = async () => {
+    const nextState = !initialAutopilot;
+    if (nextState && cooldownLeft > 0) return;
+    try {
+      const res = await toggleAutopilot({ userId, newState: nextState });
+      if (!nextState) {
+        setCooldownLeft(res?.cooldownRemainingSeconds || 3);
+      }
+    } catch {
+      // erro já tratado em onError da mutation
+    }
   };
 
   const handleOpenLogs = (agentKey?: string) => {
@@ -246,7 +306,13 @@ function AgentesPage({ userId, initialAutopilot, intervalHours }: { userId: stri
                   ? `Orquestrador LIGADO. O fluxo Extrator > Scout > Analista > Redator > Sender rodará a cada ${intervalHours} hora(s).`
                   : "Orquestrador DESLIGADO. O fluxo automatizado está em pausa."}
               </p>
-              {countdown && (
+              {initialAutopilot && isRunning && (
+                <div className="mt-3 inline-flex items-center gap-2 rounded-md bg-primary/15 px-3 py-1.5 text-sm font-mono text-primary font-medium shadow-sm">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Executando ciclo agora...
+                </div>
+              )}
+              {initialAutopilot && !isRunning && countdown && (
                 <div className="mt-3 inline-flex items-center gap-2 rounded-md bg-primary/10 px-3 py-1.5 text-sm font-mono text-primary font-medium shadow-sm">
                   <Activity className="h-4 w-4 animate-pulse" />
                   Próximo ciclo em: {countdown}
@@ -259,10 +325,16 @@ function AgentesPage({ userId, initialAutopilot, intervalHours }: { userId: stri
             variant={initialAutopilot ? "destructive" : "default"}
             className={initialAutopilot ? "" : "bg-gradient-primary shadow-glow"}
             onClick={handleToggle}
-            disabled={isPending}
+            disabled={isPending || (!initialAutopilot && cooldownLeft > 0)}
           >
-            {isPending ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-            {initialAutopilot ? "Desligar Motor" : "Ligar Motor"}
+            {isPending || (!initialAutopilot && cooldownLeft > 0) ? (
+              <Loader2 className="h-4 w-4 animate-spin mr-2" />
+            ) : null}
+            {initialAutopilot
+              ? "Desligar Motor"
+              : cooldownLeft > 0
+                ? `Aguarde ${cooldownLeft}s...`
+                : "Ligar Motor"}
           </Button>
         </CardContent>
       </Card>

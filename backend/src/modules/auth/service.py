@@ -98,9 +98,8 @@ class AuthService:
             pass
 
         try:
-            from backend.src.modules.extractor.router import active_autopilots
-            if user_id in active_autopilots:
-                active_autopilots.remove(user_id)
+            from backend.src.modules.extractor.scheduler import autopilot_scheduler
+            autopilot_scheduler.stop_user(user_id, apply_cooldown=False, log_activity=False)
         except Exception:
             pass
 

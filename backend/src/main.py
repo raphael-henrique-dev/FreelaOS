@@ -1,5 +1,6 @@
 import os
 import logging
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
@@ -51,7 +52,18 @@ try:
 except ImportError:
     inbox_router = None
 
+from backend.src.modules.extractor.scheduler import autopilot_scheduler
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await autopilot_scheduler.start()
+    try:
+        yield
+    finally:
+        await autopilot_scheduler.stop()
+
 app = FastAPI(title="FreelaOS Agents API (Clean Arch)",
+              lifespan=lifespan,
               docs_url="/api/docs" if PROD == True else None,
               openapi_url="/api/openapi.json" if PROD == True else None,
               redoc_url="/api/redoc" if PROD == True else None)
